@@ -98,32 +98,44 @@ class GatewayAuthorizationMixin:
         """Resolve the live adapter whose intake policy should gate authorization.
 
         In multiplex mode, secondary-profile adapters live in
-        ``_profile_adapters[profile]`` while the default/active profile uses
-        ``self.adapters``. ``SessionSource.profile`` selects which map to consult.
-        When a stamped profile has its own adapter registry entry, the default
-        profile's same-platform adapter must not be consulted as a fallback.
+        ``_profile_adapters[profile]`` while the gateway's own (active)
+        profile uses ``self.adapters``. ``SessionSource.profile`` selects which
+        map to consult. When a stamped profile has its own adapter registry
+        entry, the active profile's same-platform adapter must not be
+        consulted as a fallback.
+
+        The comparison is against the gateway's CACHED active profile name —
+        not the literal string ``"default"`` — so a gateway started under a
+        named profile (``hermes -p beta gateway``) that multiplexes the
+        default profile as a secondary still routes ``profile="default"``
+        sources to ``_profile_adapters["default"]`` instead of the primary
+        map (#80884 review).
         """
         if not platform:
             return None
         profile_name = (profile or "").strip() or None
-        if profile_name and profile_name != "default":
-            active_profile = None
-            active_profile_fn = getattr(self, "_active_profile_name", None)
-            if callable(active_profile_fn):
-                try:
-                    active_profile = active_profile_fn()
-                except Exception:
-                    active_profile = None
-            if profile_name == active_profile:
-                adapters = getattr(self, "adapters", None) or {}
-                return adapters.get(platform)
+        active_profile = None
+        active_profile_fn = getattr(self, "_active_profile_name", None)
+        if callable(active_profile_fn):
+            try:
+                active_profile = active_profile_fn()
+            except Exception:
+                active_profile = None
+        if not active_profile:
+            # Mixin hosted outside GatewayRunner, or the lookup failed: assume
+            # the legacy single-profile default so "default"-stamped sources
+            # keep their historical primary-map behavior.
+            active_profile = "default"
+        if profile_name and profile_name != active_profile:
             profile_adapters = getattr(self, "_profile_adapters", None) or {}
             if profile_name in profile_adapters:
                 return profile_adapters[profile_name].get(platform)
             # Fail closed: a stamped secondary profile with no registry entry
             # (e.g. its adapter failed to connect) must NOT fall back to the
-            # default profile's adapter — that sends replies out the wrong bot.
+            # primary adapter — that sends replies out the wrong bot.
             return None
+        # Primary: unstamped source, or stamped with the gateway's own
+        # (cached active) profile name.
         adapters = getattr(self, "adapters", None) or {}
         return adapters.get(platform)
 

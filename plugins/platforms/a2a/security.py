@@ -37,6 +37,35 @@ from typing import Optional
 logger = logging.getLogger(__name__)
 
 
+def credential_from_scope(name: str) -> str:
+    """Read an A2A credential honoring the active profile secret scope.
+
+    Multiplexed SECONDARY adapters are constructed inside
+    ``_profile_runtime_scope``: the installed scope is authoritative there,
+    and a miss means "not configured" — falling through to ``os.environ``
+    would silently read the *default* profile's value (#80884).
+
+    The multiplex PRIMARY adapter and single-profile deployments are
+    constructed unscoped: ``get_secret`` either reads ``os.environ`` itself
+    (multiplex inactive) or fail-closes with ``UnscopedSecretError``
+    (multiplex active) — and the process env IS the primary profile's env,
+    so the env fallback is correct in both cases.
+
+    Only ``UnscopedSecretError`` falls back: any OTHER failure while a scope
+    is installed must propagate (fail closed) rather than leak the process
+    env across profiles.
+    """
+    try:
+        from agent.secret_scope import UnscopedSecretError, get_secret
+    except ImportError:
+        return os.getenv(name, "")
+    try:
+        val = get_secret(name, None)
+        return val if val is not None else ""
+    except UnscopedSecretError:
+        return os.getenv(name, "")
+
+
 # --------------------------------------------------------------------------
 # Bearer auth + peer identity
 # --------------------------------------------------------------------------
@@ -342,11 +371,16 @@ _BLOCKED_PREFIXES = (
 )
 
 
-def is_safe_callback_url(url: str) -> bool:
+def is_safe_callback_url(url: str, *, localhost_only_override: Optional[bool] = None) -> bool:
     """Check if a push notification callback URL is safe from SSRF.
 
     Blocks internal/private/loopback/metadata addresses.
     Only allows http:// and https:// schemes.
+
+    ``localhost_only_override`` lets a multiplexed adapter pass its
+    construction-time snapshot: the env-backed ``localhost_only()`` read would
+    see the *default* profile's tokens here and could wrongly permit loopback
+    callbacks for a remote-enabled secondary profile (#80884).
     """
     if not url or not isinstance(url, str):
         return False
@@ -360,18 +394,19 @@ def is_safe_callback_url(url: str) -> bool:
     if not hostname:
         return False
     hostname_lower = hostname.lower()
+    is_local = localhost_only() if localhost_only_override is None else localhost_only_override
     if hostname_lower == "localhost":
         # Loopback callbacks only make sense for local testing.
-        return localhost_only()
+        return is_local
     for prefix in _BLOCKED_PREFIXES:
         if hostname_lower.startswith(prefix.lower()):
-            if localhost_only() and prefix in ("127.", "::1"):
+            if is_local and prefix in ("127.", "::1"):
                 return True
             return False
     try:
         ip = ipaddress.ip_address(hostname)
         if ip.is_loopback or ip.is_link_local or ip.is_private or ip.is_reserved:
-            if localhost_only() and ip.is_loopback:
+            if is_local and ip.is_loopback:
                 return True
             return False
     except ValueError:

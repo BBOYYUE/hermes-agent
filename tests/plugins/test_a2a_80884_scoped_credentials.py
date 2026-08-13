@@ -159,3 +159,130 @@ class TestModuleLevelBackwardCompat:
             security.authenticate("Bearer s", "1.1.1.1", peer_tokens={}, shared_token="s")
             == "ip:1.1.1.1"
         )
+
+
+class TestCredentialFromScopeFailClosed:
+    """#80884 review finding: only UnscopedSecretError may fall back to the
+    process env. Any other failure while a scope is installed must propagate
+    rather than silently leak the primary profile's environment."""
+
+    def test_non_unscoped_error_propagates(self, monkeypatch, multiplex_on):
+        import agent.secret_scope as ss
+
+        def _boom(name, default=None):
+            raise RuntimeError("scope store corrupted")
+
+        monkeypatch.setattr(ss, "get_secret", _boom)
+        token = set_secret_scope({"A2A_PEER_TOKENS": "alpha:tok"})
+        try:
+            with pytest.raises(RuntimeError):
+                security.credential_from_scope("A2A_PEER_TOKENS")
+        finally:
+            reset_secret_scope(token)
+
+    def test_unscoped_error_falls_back_to_env(self, monkeypatch, multiplex_on):
+        import agent.secret_scope as ss
+
+        def _raise_unscoped(name, default=None):
+            raise ss.UnscopedSecretError("no scope")
+
+        monkeypatch.setattr(ss, "get_secret", _raise_unscoped)
+        monkeypatch.setenv("A2A_PEER_TOKENS", "root:env-tok")
+        assert security.credential_from_scope("A2A_PEER_TOKENS") == "root:env-tok"
+
+
+class TestScopedCallbackSsrf:
+    """#80884 review finding: a remote-enabled secondary profile must not
+    inherit the (tokenless) default profile's localhost_only=True and thereby
+    permit loopback push callbacks from remote peers."""
+
+    def test_remote_secondary_rejects_loopback_callback(self, monkeypatch, multiplex_on):
+        monkeypatch.delenv("A2A_PEER_TOKENS", raising=False)
+        monkeypatch.delenv("A2A_BEARER_TOKEN", raising=False)
+        token = set_secret_scope({"A2A_PEER_TOKENS": "alpha:tok"})
+        try:
+            adapter = _make_adapter()
+        finally:
+            reset_secret_scope(token)
+
+        assert adapter._localhost_only is False
+        # Env-backed read says localhost-only (no tokens in process env)...
+        assert security.localhost_only() is True
+        assert security.is_safe_callback_url("http://127.0.0.1:9999/hook") is True
+        # ...but the adapter's snapshot governs: loopback is rejected.
+        assert (
+            security.is_safe_callback_url(
+                "http://127.0.0.1:9999/hook",
+                localhost_only_override=adapter._localhost_only,
+            )
+            is False
+        )
+        assert (
+            security.is_safe_callback_url(
+                "http://localhost/hook", localhost_only_override=adapter._localhost_only
+            )
+            is False
+        )
+
+
+class TestScopedEnablementProbe:
+    """#80884 review finding: the plugin is_connected probe must read A2A_PORT
+    through the profile scope."""
+
+    def test_probe_honors_scoped_port(self, monkeypatch, multiplex_on):
+        from gateway.config import PlatformConfig
+        from plugins.platforms.a2a import is_connected
+
+        monkeypatch.delenv("A2A_PORT", raising=False)
+        token = set_secret_scope({"A2A_PORT": "9991"})
+        try:
+            assert is_connected(PlatformConfig(enabled=False)) is True
+        finally:
+            reset_secret_scope(token)
+
+    def test_probe_scope_miss_does_not_leak_primary_port(self, monkeypatch, multiplex_on):
+        from gateway.config import PlatformConfig
+        from plugins.platforms.a2a import is_connected
+
+        monkeypatch.setenv("A2A_PORT", "9900")  # primary profile's env
+        token = set_secret_scope({})  # secondary scope: no A2A_PORT
+        try:
+            assert is_connected(PlatformConfig(enabled=False)) is False
+        finally:
+            reset_secret_scope(token)
+
+
+class TestScopedSharedBearerAndPushSecret:
+    def test_shared_token_snapshot_and_primary_token_rejection(
+        self, monkeypatch, multiplex_on
+    ):
+        """Secondary snapshot holds its own shared bearer token; the primary
+        profile's peer token is NOT accepted."""
+        monkeypatch.setenv("A2A_PEER_TOKENS", "root:primary-tok")
+        token = set_secret_scope({"A2A_BEARER_TOKEN": "scoped-shared"})
+        try:
+            adapter = _make_adapter()
+        finally:
+            reset_secret_scope(token)
+
+        assert adapter._inbound_shared_token == "scoped-shared"
+        assert adapter._authenticate_inbound("Bearer scoped-shared", "10.0.0.1") == "ip:10.0.0.1"
+        assert adapter._authenticate_inbound("Bearer primary-tok", "10.0.0.1") is None
+
+    def test_push_secret_snapshot_and_bearer_fallback(self, monkeypatch, multiplex_on):
+        token = set_secret_scope({"A2A_BEARER_TOKEN": "scoped-shared"})
+        try:
+            adapter = _make_adapter()
+        finally:
+            reset_secret_scope(token)
+        # No A2A_PUSH_SECRET in scope: falls back to the scoped bearer token.
+        assert adapter._inbound_push_secret == "scoped-shared"
+
+        token = set_secret_scope(
+            {"A2A_BEARER_TOKEN": "scoped-shared", "A2A_PUSH_SECRET": "dedicated"}
+        )
+        try:
+            adapter2 = _make_adapter()
+        finally:
+            reset_secret_scope(token)
+        assert adapter2._inbound_push_secret == "dedicated"

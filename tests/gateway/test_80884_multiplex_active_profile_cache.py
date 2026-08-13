@@ -128,3 +128,53 @@ class TestBareRunnerFallback:
         # No _active_profile_name_cache stamped.
         assert isinstance(runner._active_profile_name(), str)
         assert runner._active_profile_name()  # non-empty
+
+
+class TestNamedActiveProfileTopology:
+    """#80884 review finding: the fix must not hardcode the literal "default".
+
+    A gateway started under a NAMED profile (`hermes -p beta gateway`) that
+    multiplexes the default profile as a secondary holds beta's adapters in
+    self.adapters and default's in _profile_adapters["default"]. A source
+    stamped profile="default" must resolve to the secondary registry, not
+    the primary map.
+    """
+
+    def _named_active_runner(self) -> GatewayRunner:
+        runner = GatewayRunner.__new__(GatewayRunner)
+        runner.adapters = {}  # beta's adapters (none for a2a in this scenario)
+        runner._profile_adapters = {}
+        runner._active_profile_name_cache = "beta"  # named active profile
+        return runner
+
+    def test_default_stamped_source_resolves_to_secondary_registry(self):
+        runner = self._named_active_runner()
+        fake = _FakeA2AAdapter()
+        runner._profile_adapters = {"default": {Platform("a2a"): fake}}
+
+        assert runner._authorization_adapter(Platform("a2a"), "default") is fake
+        assert (
+            runner._adapter_authorization_is_upstream(Platform("a2a"), profile="default")
+            is True
+        )
+
+    def test_default_stamped_source_does_not_hit_primary_map(self):
+        runner = self._named_active_runner()
+        primary_a2a = _FakeA2AAdapter()
+        runner.adapters = {Platform("a2a"): primary_a2a}  # beta HAS a2a
+        runner._profile_adapters = {"default": {}}
+        # default's registry entry exists but has no a2a adapter: fail closed,
+        # never borrow the named primary's adapter for another profile.
+        assert runner._authorization_adapter(Platform("a2a"), "default") is None
+
+    def test_named_active_stamped_source_uses_primary_map(self):
+        runner = self._named_active_runner()
+        primary_a2a = _FakeA2AAdapter()
+        runner.adapters = {Platform("a2a"): primary_a2a}
+        assert runner._authorization_adapter(Platform("a2a"), "beta") is primary_a2a
+
+    def test_unstamped_source_uses_primary_map(self):
+        runner = self._named_active_runner()
+        primary_a2a = _FakeA2AAdapter()
+        runner.adapters = {Platform("a2a"): primary_a2a}
+        assert runner._authorization_adapter(Platform("a2a"), None) is primary_a2a

@@ -74,29 +74,6 @@ def _reply_timeout() -> float:
         return 300.0
 
 
-def _credential(name: str) -> str:
-    """Read an A2A credential honoring the active profile secret scope.
-
-    Multiplexed SECONDARY adapters are constructed inside
-    ``_profile_runtime_scope``: the installed scope is authoritative there,
-    and a miss means "not configured" — falling through to ``os.environ``
-    would silently read the *default* profile's value (#80884).
-
-    The multiplex PRIMARY adapter and single-profile deployments are
-    constructed unscoped: ``get_secret`` either reads ``os.environ`` itself
-    (multiplex inactive) or fail-closes with ``UnscopedSecretError``
-    (multiplex active) — and the process env IS the primary profile's env,
-    so the env fallback is correct in both cases.
-    """
-    try:
-        from agent.secret_scope import get_secret
-
-        val = get_secret(name, None)
-        return val if val is not None else ""
-    except Exception:
-        return os.getenv(name, "")
-
-
 def _default_agent_name() -> str:
     name = os.getenv("A2A_AGENT_NAME", "").strip()
     if name:
@@ -372,12 +349,12 @@ class A2AAdapter(BasePlatformAdapter):
         # with NO scope — module-level ``os.getenv`` there reads the process
         # env, i.e. the *default* profile's values in a multiplexer, which is
         # why secondary profiles' A2A_PEER_TOKENS used to be ignored (#80884).
-        self._inbound_peer_tokens = security.parse_peer_tokens(_credential("A2A_PEER_TOKENS"))
-        self._inbound_shared_token = _credential("A2A_BEARER_TOKEN").strip()
+        self._inbound_peer_tokens = security.parse_peer_tokens(security.credential_from_scope("A2A_PEER_TOKENS"))
+        self._inbound_shared_token = security.credential_from_scope("A2A_BEARER_TOKEN").strip()
         # Trusted peers: env first, config.yaml (a2a.trusted_peers) fallback —
         # mirrors security.get_trusted_peers(). load_config() here reads THIS
         # profile's config because construction runs inside its scope.
-        _trusted_raw = _credential("A2A_TRUSTED_PEERS").strip()
+        _trusted_raw = security.credential_from_scope("A2A_TRUSTED_PEERS").strip()
         if _trusted_raw:
             self._inbound_trusted_peers = {p.strip() for p in _trusted_raw.split(",") if p.strip()}
         else:
@@ -392,18 +369,18 @@ class A2AAdapter(BasePlatformAdapter):
                 )
             except Exception:
                 self._inbound_trusted_peers = set()
-        self._inbound_allow_all = _credential("A2A_ALLOW_ALL_USERS").strip().lower() in (
+        self._inbound_allow_all = security.credential_from_scope("A2A_ALLOW_ALL_USERS").strip().lower() in (
             "1", "true", "yes",
         )
         # Push-signing secret mirrors get_push_secret()'s fallback: the
         # dedicated A2A_PUSH_SECRET, else the shared bearer token.
         self._inbound_push_secret = (
-            _credential("A2A_PUSH_SECRET").strip() or self._inbound_shared_token
+            security.credential_from_scope("A2A_PUSH_SECRET").strip() or self._inbound_shared_token
         )
         self._localhost_only = not (self._inbound_shared_token or self._inbound_peer_tokens)
-        self.port = int(_credential("A2A_PORT") or extra.get("port", _DEFAULT_PORT))
+        self.port = int(security.credential_from_scope("A2A_PORT") or extra.get("port", _DEFAULT_PORT))
         self.host = security.resolve_bind_host(
-            _credential("A2A_HOST"), localhost_only_override=self._localhost_only
+            security.credential_from_scope("A2A_HOST"), localhost_only_override=self._localhost_only
         )
         self.agent_name = _default_agent_name()
         self._advertised_toolsets = [
@@ -1274,7 +1251,7 @@ class A2AAdapter(BasePlatformAdapter):
         if not callback_url:
             return
 
-        if not security.is_safe_callback_url(callback_url):
+        if not security.is_safe_callback_url(callback_url, localhost_only_override=self._localhost_only):
             logger.warning("A2A: push notification for task %s blocked — unsafe callback URL: %s",
                            task_id, callback_url)
             protocol.metrics.push_failed += 1

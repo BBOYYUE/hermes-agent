@@ -13,7 +13,6 @@ Zero core edits — everything goes through the public PluginContext surface
 from __future__ import annotations
 
 import logging
-import os
 
 logger = logging.getLogger(__name__)
 
@@ -39,9 +38,15 @@ def is_connected(config) -> bool:
 
     The gateway only instantiates enabled platforms, so reaching here means the
     operator opted in; the adapter itself enforces bind safety.
+
+    ``A2A_PORT`` is read through the profile secret scope so a multiplexed
+    secondary profile's own ``.env`` is honored (and the default profile's
+    port does not leak into this profile's enablement decision) — #80884.
     """
+    from .security import credential_from_scope
+
     extra = getattr(config, "extra", {}) or {}
-    return bool(extra.get("enabled")) or bool(os.getenv("A2A_PORT"))
+    return bool(extra.get("enabled")) or bool(credential_from_scope("A2A_PORT"))
 
 
 def interactive_setup() -> None:
