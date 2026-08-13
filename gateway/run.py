@@ -6020,6 +6020,20 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # sites are untouched when multiplexing is off (this dict is empty).
         # Populated by _start_secondary_profile_adapters().
         self._profile_adapters: Dict[str, Dict[Platform, BasePlatformAdapter]] = {}
+        # The profile this gateway process represents is a fixed startup
+        # identity — resolve it NOW, before any inbound handler enters
+        # ``_profile_runtime_scope`` and overrides ``get_hermes_home()`` to a
+        # secondary profile's home. ``get_active_profile_name()`` infers the
+        # profile from the current HERMES_HOME, so a dynamic lookup inside a
+        # secondary scope misidentifies the gateway's own profile as the
+        # secondary one — which makes ``_authorization_adapter()`` take the
+        # active-profile branch, look the platform up in the (empty) primary
+        # adapter map, and default-deny authorized peers (#80884).
+        try:
+            from hermes_cli.profiles import get_active_profile_name
+            self._active_profile_name_cache: str = get_active_profile_name() or "default"
+        except Exception:
+            self._active_profile_name_cache = "default"
         self._warn_if_docker_media_delivery_is_risky()
         _gateway_runner_ref = _weakref.ref(self)
 
@@ -12822,7 +12836,21 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 await asyncio.sleep(1)
 
     def _active_profile_name(self) -> str:
-        """Return the profile name this gateway represents."""
+        """Return the profile name this gateway represents.
+
+        This is a fixed process identity resolved once in ``__init__`` — NOT
+        a dynamic lookup. Under multiplex, inbound message handlers run inside
+        ``_profile_runtime_scope(secondary_home)``, which overrides
+        ``get_hermes_home()``; a dynamic ``get_active_profile_name()`` there
+        would return the *secondary* profile's name, corrupting any check
+        that compares it against a message's owning profile (#80884).
+
+        Bare test runners built via ``object.__new__`` (pitfall #17) have no
+        cache and fall back to the dynamic lookup, preserving test behavior.
+        """
+        cached = getattr(self, "_active_profile_name_cache", None)
+        if cached:
+            return cached
         try:
             from hermes_cli.profiles import get_active_profile_name
             return get_active_profile_name() or "default"
