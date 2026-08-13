@@ -74,6 +74,29 @@ def _reply_timeout() -> float:
         return 300.0
 
 
+def _credential(name: str) -> str:
+    """Read an A2A credential honoring the active profile secret scope.
+
+    Multiplexed SECONDARY adapters are constructed inside
+    ``_profile_runtime_scope``: the installed scope is authoritative there,
+    and a miss means "not configured" — falling through to ``os.environ``
+    would silently read the *default* profile's value (#80884).
+
+    The multiplex PRIMARY adapter and single-profile deployments are
+    constructed unscoped: ``get_secret`` either reads ``os.environ`` itself
+    (multiplex inactive) or fail-closes with ``UnscopedSecretError``
+    (multiplex active) — and the process env IS the primary profile's env,
+    so the env fallback is correct in both cases.
+    """
+    try:
+        from agent.secret_scope import get_secret
+
+        val = get_secret(name, None)
+        return val if val is not None else ""
+    except Exception:
+        return os.getenv(name, "")
+
+
 def _default_agent_name() -> str:
     name = os.getenv("A2A_AGENT_NAME", "").strip()
     if name:
@@ -227,7 +250,7 @@ class A2ARequestHandler(BaseHTTPRequestHandler):
             }
             # Do not leak profile/tenant topology on remote unauthenticated GETs.
             # Agent Cards are intentionally public; health topology is not.
-            if security.localhost_only() or security.authenticate(
+            if self.adapter._localhost_only or self.adapter._authenticate_inbound(
                 self.headers.get("Authorization"),
                 self.client_address[0] if self.client_address else "",
             ) is not None:
@@ -246,7 +269,7 @@ class A2ARequestHandler(BaseHTTPRequestHandler):
 
         # Identity comes from the presented credential (or the socket in
         # localhost-only mode) — never from the request body.
-        identity = security.authenticate(self.headers.get("Authorization"), client_ip)
+        identity = adapter._authenticate_inbound(self.headers.get("Authorization"), client_ip)
         if identity is None:
             self._json(401, protocol.jsonrpc_error(None, protocol.ERR_UNAUTHORIZED, "unauthorized"))
             return
@@ -292,7 +315,7 @@ class A2ARequestHandler(BaseHTTPRequestHandler):
             self._json(429, protocol.jsonrpc_error(req_id, protocol.ERR_RATE_LIMITED, "rate limit exceeded"))
             return
 
-        if not security.is_trusted_peer(identity):
+        if not adapter._is_trusted_inbound(identity):
             self._json(403, protocol.jsonrpc_error(
                 req_id, protocol.ERR_UNTRUSTED_PEER, f"peer '{identity}' not trusted"))
             return
@@ -343,8 +366,45 @@ class A2AAdapter(BasePlatformAdapter):
         super().__init__(config=config, platform=platform)
 
         extra = getattr(config, "extra", {}) or {}
-        self.port = int(os.getenv("A2A_PORT") or extra.get("port", _DEFAULT_PORT))
-        self.host = security.resolve_bind_host()
+        # Snapshot inbound credentials NOW, while the profile secret scope is
+        # active (multiplex secondary adapters are constructed inside
+        # ``_profile_runtime_scope``). The HTTP handler thread (do_POST) runs
+        # with NO scope — module-level ``os.getenv`` there reads the process
+        # env, i.e. the *default* profile's values in a multiplexer, which is
+        # why secondary profiles' A2A_PEER_TOKENS used to be ignored (#80884).
+        self._inbound_peer_tokens = security.parse_peer_tokens(_credential("A2A_PEER_TOKENS"))
+        self._inbound_shared_token = _credential("A2A_BEARER_TOKEN").strip()
+        # Trusted peers: env first, config.yaml (a2a.trusted_peers) fallback —
+        # mirrors security.get_trusted_peers(). load_config() here reads THIS
+        # profile's config because construction runs inside its scope.
+        _trusted_raw = _credential("A2A_TRUSTED_PEERS").strip()
+        if _trusted_raw:
+            self._inbound_trusted_peers = {p.strip() for p in _trusted_raw.split(",") if p.strip()}
+        else:
+            try:
+                from hermes_cli.config import load_config
+
+                _peers_list = ((load_config() or {}).get("a2a") or {}).get("trusted_peers", [])
+                self._inbound_trusted_peers = (
+                    {str(p).strip() for p in _peers_list if p}
+                    if isinstance(_peers_list, list)
+                    else set()
+                )
+            except Exception:
+                self._inbound_trusted_peers = set()
+        self._inbound_allow_all = _credential("A2A_ALLOW_ALL_USERS").strip().lower() in (
+            "1", "true", "yes",
+        )
+        # Push-signing secret mirrors get_push_secret()'s fallback: the
+        # dedicated A2A_PUSH_SECRET, else the shared bearer token.
+        self._inbound_push_secret = (
+            _credential("A2A_PUSH_SECRET").strip() or self._inbound_shared_token
+        )
+        self._localhost_only = not (self._inbound_shared_token or self._inbound_peer_tokens)
+        self.port = int(_credential("A2A_PORT") or extra.get("port", _DEFAULT_PORT))
+        self.host = security.resolve_bind_host(
+            _credential("A2A_HOST"), localhost_only_override=self._localhost_only
+        )
         self.agent_name = _default_agent_name()
         self._advertised_toolsets = [
             t.strip() for t in (
@@ -402,6 +462,30 @@ class A2AAdapter(BasePlatformAdapter):
         """
         return True
 
+    # ── Inbound auth (profile-scoped snapshots, #80884) ─────────────────
+
+    def _authenticate_inbound(self, auth_header: Optional[str], client_ip: str = "") -> Optional[str]:
+        """Authenticate an inbound request against this adapter's scoped tokens."""
+        return security.authenticate(
+            auth_header,
+            client_ip,
+            peer_tokens=self._inbound_peer_tokens,
+            shared_token=self._inbound_shared_token,
+        )
+
+    def _is_trusted_inbound(self, identity: str) -> bool:
+        """Whether an authenticated identity may run tasks on this adapter.
+
+        Mirrors ``security.is_trusted_peer`` but reads the scoped snapshot:
+        open when A2A_ALLOW_ALL_USERS or in localhost-only mode; otherwise any
+        authenticated identity unless a trusted-peer allow-list restricts it.
+        """
+        if self._inbound_allow_all or self._localhost_only:
+            return True
+        if not self._inbound_trusted_peers:
+            return True
+        return identity in self._inbound_trusted_peers
+
     # ── Lifecycle ─────────────────────────────────────────────────────────
 
     async def connect(self, **_kwargs) -> bool:
@@ -440,7 +524,7 @@ class A2AAdapter(BasePlatformAdapter):
 
         self._mark_connected()
 
-        exposure = "localhost-only" if security.localhost_only() else "REMOTE (bearer auth)"
+        exposure = "localhost-only" if self._localhost_only else "REMOTE (bearer auth)"
         logger.info(
             "A2A: serving Agent Card + JSON-RPC on http://%s:%s (%s) as %r; %d routed agent(s)",
             self.host, self.port, exposure, self.agent_name, len(self._agents),
@@ -611,7 +695,7 @@ class A2AAdapter(BasePlatformAdapter):
             skills=self._advertised_skills(agent),
             streaming=bool(agent.get("local", True)),
             push_notifications=True,
-            auth_required=not security.localhost_only(),
+            auth_required=not self._localhost_only,
             tenant=str(agent.get("tenant") or ""),
         )
 
@@ -1199,7 +1283,7 @@ class A2AAdapter(BasePlatformAdapter):
         # Push payload uses the StreamResponse format (same as streaming).
         payload = protocol.status_update(task_id, context_id, state, (reply or "")[:2000])
 
-        signature = security.sign_push_payload(payload)
+        signature = security.sign_push_payload(payload, secret=self._inbound_push_secret)
         headers = {"Content-Type": "application/json"}
         if signature:
             headers["X-A2A-Signature"] = signature

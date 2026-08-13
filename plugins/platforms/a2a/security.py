@@ -46,16 +46,10 @@ def get_bearer_token() -> str:
     return os.getenv("A2A_BEARER_TOKEN", "").strip()
 
 
-def get_peer_tokens() -> dict[str, str]:
-    """Parse A2A_PEER_TOKENS ("alice:tok1,bob:tok2") into {token: peer_name}.
-
-    Per-peer tokens give each remote agent its own credential, so the identity
-    used for rate limiting, trust, and audit is authenticated — not whatever
-    the request body claims.
-    """
-    raw = os.getenv("A2A_PEER_TOKENS", "").strip()
+def parse_peer_tokens(raw: str) -> dict[str, str]:
+    """Parse an A2A_PEER_TOKENS value ("alice:tok1,bob:tok2") into {token: peer_name}."""
     out: dict[str, str] = {}
-    for pair in raw.split(","):
+    for pair in (raw or "").split(","):
         pair = pair.strip()
         if not pair or ":" not in pair:
             continue
@@ -64,6 +58,22 @@ def get_peer_tokens() -> dict[str, str]:
         if name and token:
             out[token] = name
     return out
+
+
+def get_peer_tokens() -> dict[str, str]:
+    """Parse A2A_PEER_TOKENS ("alice:tok1,bob:tok2") into {token: peer_name}.
+
+    Per-peer tokens give each remote agent its own credential, so the identity
+    used for rate limiting, trust, and audit is authenticated — not whatever
+    the request body claims.
+
+    NOTE: reads the process env. In a profile multiplexer, inbound adapters
+    must use their construction-time snapshot instead (see
+    ``A2AAdapter._inbound_peer_tokens``) — the HTTP handler thread runs outside
+    any profile secret scope, so ``os.environ`` here is the *default* profile's
+    env (#80884).
+    """
+    return parse_peer_tokens(os.getenv("A2A_PEER_TOKENS", "").strip())
 
 
 def _parse_bearer(auth_header: Optional[str]) -> Optional[str]:
@@ -75,7 +85,13 @@ def _parse_bearer(auth_header: Optional[str]) -> Optional[str]:
     return parts[1].strip()
 
 
-def authenticate(auth_header: Optional[str], client_ip: str = "") -> Optional[str]:
+def authenticate(
+    auth_header: Optional[str],
+    client_ip: str = "",
+    *,
+    peer_tokens: Optional[dict[str, str]] = None,
+    shared_token: Optional[str] = None,
+) -> Optional[str]:
     """Authenticate an inbound request; return the peer identity or None.
 
     - No tokens configured (localhost-only mode): identity is ``ip:<addr>``.
@@ -84,9 +100,17 @@ def authenticate(auth_header: Optional[str], client_ip: str = "") -> Optional[st
     - Otherwise: None (reject with 401).
 
     Comparisons are constant-time (hmac.compare_digest).
+
+    ``peer_tokens``/``shared_token`` override the env-read defaults — inbound
+    adapters under a profile multiplexer pass their construction-time
+    snapshots, because the HTTP handler thread has no profile secret scope
+    and the process env holds the default profile's values (#80884).
     """
-    peer_tokens = get_peer_tokens()
-    shared = get_bearer_token()
+    if peer_tokens is None:
+        peer_tokens = get_peer_tokens()
+    if shared_token is None:
+        shared_token = get_bearer_token()
+    shared = shared_token
     if not peer_tokens and not shared:
         return f"ip:{client_ip or 'local'}"
     presented = _parse_bearer(auth_header)
@@ -105,18 +129,28 @@ def localhost_only() -> bool:
     return not (get_bearer_token() or get_peer_tokens())
 
 
-def resolve_bind_host() -> str:
+def resolve_bind_host(
+    requested: Optional[str] = None,
+    *,
+    localhost_only_override: Optional[bool] = None,
+) -> str:
     """Resolve the safe inbound bind host.
 
     Rule: localhost unless the operator BOTH configured a token (shared or
     per-peer) AND explicitly asked for a wider host. A token alone does not
     widen the bind — opting into remote exposure must be deliberate.
+
+    ``requested``/``localhost_only_override`` let a multiplexed adapter pass
+    its profile-scoped snapshot instead of reading the process env (#80884).
     """
-    requested = os.getenv("A2A_HOST", "").strip() or "127.0.0.1"
+    if requested is None:
+        requested = os.getenv("A2A_HOST", "").strip()
+    requested = (requested or "").strip() or "127.0.0.1"
     loopback = {"127.0.0.1", "localhost", "::1"}
     if requested in loopback:
         return requested
-    if localhost_only():
+    is_localhost_only = localhost_only() if localhost_only_override is None else localhost_only_override
+    if is_localhost_only:
         logger.warning(
             "A2A: A2A_HOST=%s ignored — no A2A_BEARER_TOKEN or A2A_PEER_TOKENS "
             "set; binding to 127.0.0.1. Configure a token to expose A2A remotely.",
@@ -265,14 +299,18 @@ def get_push_secret() -> str:
     return get_bearer_token()
 
 
-def sign_push_payload(payload: dict) -> str:
+def sign_push_payload(payload: dict, *, secret: Optional[str] = None) -> str:
     """HMAC-SHA256 sign a push notification payload.
 
     Returns hex-encoded signature. Empty string if no secret configured.
     Receivers verify by HMAC-ing the JSON body (sorted keys) with the shared
     secret and comparing against the X-A2A-Signature header.
+
+    ``secret`` overrides the env-read default for multiplexed adapters
+    (#80884).
     """
-    secret = get_push_secret()
+    if secret is None:
+        secret = get_push_secret()
     if not secret:
         return ""
     body = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
