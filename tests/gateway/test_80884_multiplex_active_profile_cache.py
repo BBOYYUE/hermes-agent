@@ -178,3 +178,13 @@ class TestNamedActiveProfileTopology:
         primary_a2a = _FakeA2AAdapter()
         runner.adapters = {Platform("a2a"): primary_a2a}
         assert runner._authorization_adapter(Platform("a2a"), None) is primary_a2a
+
+    def test_default_active_default_stamped_uses_primary_map(self):
+        """The canonical single-home multiplex case: active == 'default',
+        source stamped 'default' → primary map (legacy behavior preserved)."""
+        runner = GatewayRunner.__new__(GatewayRunner)
+        primary_a2a = _FakeA2AAdapter()
+        runner.adapters = {Platform("a2a"): primary_a2a}
+        runner._profile_adapters = {}
+        runner._active_profile_name_cache = "default"
+        assert runner._authorization_adapter(Platform("a2a"), "default") is primary_a2a

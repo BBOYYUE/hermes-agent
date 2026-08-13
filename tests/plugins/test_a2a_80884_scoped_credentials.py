@@ -190,6 +190,16 @@ class TestCredentialFromScopeFailClosed:
         monkeypatch.setenv("A2A_PEER_TOKENS", "root:env-tok")
         assert security.credential_from_scope("A2A_PEER_TOKENS") == "root:env-tok"
 
+    def test_broken_secret_scope_import_fails_closed(self, monkeypatch):
+        """A broken core install (agent.secret_scope unimportable) must NOT
+        silently read process credentials — the exception propagates and the
+        adapter never starts with the wrong profile's tokens."""
+        import sys
+
+        monkeypatch.setitem(sys.modules, "agent.secret_scope", None)
+        with pytest.raises(ImportError):
+            security.credential_from_scope("A2A_PEER_TOKENS")
+
 
 class TestScopedCallbackSsrf:
     """#80884 review finding: a remote-enabled secondary profile must not
@@ -286,3 +296,25 @@ class TestScopedSharedBearerAndPushSecret:
         finally:
             reset_secret_scope(token)
         assert adapter2._inbound_push_secret == "dedicated"
+
+    def test_push_notification_call_site_uses_snapshot(self, monkeypatch, multiplex_on, caplog):
+        """Removing the localhost_only_override at the _send_push_notification
+        call site must turn this test red: with no tokens in the process env,
+        the env-backed read would be localhost-only and would ALLOW the
+        loopback callback through to urlopen."""
+        monkeypatch.delenv("A2A_PEER_TOKENS", raising=False)
+        monkeypatch.delenv("A2A_BEARER_TOKEN", raising=False)
+        token = set_secret_scope({"A2A_PEER_TOKENS": "alpha:tok"})
+        try:
+            adapter = _make_adapter()
+        finally:
+            reset_secret_scope(token)
+
+        monkeypatch.setattr(
+            adapter.tasks, "pop_push_url", lambda task_id: "http://127.0.0.1:9/hook"
+        )
+        import logging
+
+        with caplog.at_level(logging.WARNING):
+            adapter._send_push_notification("t-1", "ctx-1", "reply", "TASK_STATE_COMPLETED")
+        assert "unsafe callback URL" in caplog.text

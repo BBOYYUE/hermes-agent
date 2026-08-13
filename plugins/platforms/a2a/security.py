@@ -51,14 +51,14 @@ def credential_from_scope(name: str) -> str:
     (multiplex active) — and the process env IS the primary profile's env,
     so the env fallback is correct in both cases.
 
-    Only ``UnscopedSecretError`` falls back: any OTHER failure while a scope
-    is installed must propagate (fail closed) rather than leak the process
-    env across profiles.
+    Only ``UnscopedSecretError`` falls back: any OTHER failure — including a
+    broken ``agent.secret_scope`` import — must propagate (fail closed)
+    rather than leak the process env across profiles. This plugin is bundled
+    and ships in lockstep with the core, so a missing module means a broken
+    install, not a legacy deployment.
     """
-    try:
-        from agent.secret_scope import UnscopedSecretError, get_secret
-    except ImportError:
-        return os.getenv(name, "")
+    from agent.secret_scope import UnscopedSecretError, get_secret
+
     try:
         val = get_secret(name, None)
         return val if val is not None else ""
